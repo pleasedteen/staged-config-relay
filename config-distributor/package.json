@@ -1,0 +1,19 @@
+{
+  "name": "config-distributor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Configuration release middleware with batched gating, pause/resume/withdraw and reconnectable service instances",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "server": "node dist/server-main.js",
+    "instance": "node dist/instance-main.js",
+    "cli": "node dist/cli.js",
+    "fixtures": "node dist/fixtures-cli.js",
+    "verify": "tsc -p tsconfig.json && node dist/verify.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
