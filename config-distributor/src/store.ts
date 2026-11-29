@@ -63,10 +63,16 @@ interface PersistedState {
   nextVersion: Record<string, number>;
   /** instance -> version -> blob hash */
   versions: Record<string, Record<number, string>>;
-  /** instance -> digest -> version (baseline lookup for reconnect diffs) */
+  /** instance -> digest -> earliest version (baseline lookup for reconnect diffs) */
   digestIndex: Record<string, Record<string, number>>;
   /** instance -> current target { version, digest } */
   targets: Record<string, { version: number; digest: string }>;
+  /**
+   * instance -> version -> releases whose gated, un-withdrawn effects are
+   * actually part of that version's full snapshot. An ack for a version
+   * confirms exactly these batches (not every release gated so far).
+   */
+  coverage: Record<string, Record<number, string[]>>;
 }
 
 export class Store {
@@ -188,6 +194,7 @@ export class Store {
             versions: {},
             digestIndex: {},
             targets: {},
+            coverage: {},
           };
           for (const id of ev.instances) {
             st.instances[id] = {
@@ -201,6 +208,7 @@ export class Store {
             st.versions[id] = { 0: digest0 };
             st.digestIndex[id] = { [digest0]: 0 };
             st.targets[id] = { version: 0, digest: digest0 };
+            st.coverage[id] = { 0: [] };
           }
           break;
         }
@@ -248,18 +256,7 @@ export class Store {
           break;
         }
         case 'ack': {
-          const s = st!;
-          const rec = s.instances[ev.instanceId];
-          rec.ackedVersion = ev.version;
-          rec.ackedDigest = ev.digest;
-          // Every release gated for this instance is now part of the confirmed
-          // effective config; record confirmation on those still unconfirmed.
-          for (const rid of s.releaseOrder) {
-            const r = s.releases[rid];
-            if (r.gatedInstances.includes(ev.instanceId) && r.ackedVersions[ev.instanceId] === undefined) {
-              r.ackedVersions[ev.instanceId] = ev.version;
-            }
-          }
+          Store.applyAck(st!, ev.instanceId, ev.version, ev.digest);
           break;
         }
       }
@@ -269,29 +266,93 @@ export class Store {
     return st;
   }
 
+  /**
+   * Releases whose gated, un-withdrawn effects are folded into the instance's
+   * current target, in fold order.
+   */
+  private static foldedReleases(s: PersistedState, instanceId: string): string[] {
+    const folded: string[] = [];
+    for (const rid of s.releaseOrder) {
+      const r = s.releases[rid];
+      if (r.status === 'withdrawn') continue;
+      if (!r.gatedInstances.includes(instanceId)) continue;
+      folded.push(rid);
+    }
+    return folded;
+  }
+
   private static recomputeTarget(
     s: PersistedState,
     instanceId: string,
     writeBlob: (config: Config) => string,
   ): void {
+    const folded = Store.foldedReleases(s, instanceId);
     let cfg: Config = { ...s.initialConfig };
-    for (const rid of s.releaseOrder) {
-      const r = s.releases[rid];
-      if (r.status === 'withdrawn') continue;
-      if (!r.gatedInstances.includes(instanceId)) continue;
-      cfg = applyOps(cfg, r.ops);
+    for (const rid of folded) {
+      cfg = applyOps(cfg, s.releases[rid].ops);
     }
     const digest = writeBlob(cfg);
     const prev = s.targets[instanceId];
     if (prev && prev.digest === digest) {
+      // Same content reuses the existing version, but the version's coverage
+      // must still describe the batches folded into this exact snapshot.
+      s.coverage[instanceId][prev.version] = folded;
       s.instances[instanceId].targetVersion = prev.version;
       return;
     }
     const version = s.nextVersion[instanceId]++;
     s.versions[instanceId][version] = digest;
-    s.digestIndex[instanceId][digest] = version;
+    // Keep the earliest version for a digest: a later equal-content version
+    // must not overwrite the baseline an older ack/diff still refers to.
+    if (s.digestIndex[instanceId][digest] === undefined) {
+      s.digestIndex[instanceId][digest] = version;
+    }
     s.targets[instanceId] = { version, digest };
+    s.coverage[instanceId][version] = folded;
     s.instances[instanceId].targetVersion = version;
+  }
+
+  /**
+   * Apply one instance confirmation against the durable projection.
+   *
+   * The ack must describe a snapshot the server actually assigned (known
+   * version + matching digest), but it may legitimately arrive *behind* the
+   * current target after a lost confirmation or a reconnect race. Such an
+   * ack is still durable and confirms exactly the batches its version
+   * covers; it can never move the confirmation watermark backwards.
+   */
+  private static applyAck(
+    s: PersistedState,
+    instanceId: string,
+    version: number,
+    digest: string,
+  ): void {
+    const rec = s.instances[instanceId];
+    if (!rec) throw new Error(`unknown instance ${instanceId}`);
+    const knownDigest = s.versions[instanceId]?.[version];
+    if (knownDigest === undefined || knownDigest !== digest) {
+      throw new Error(
+        `ack mismatch for ${instanceId}: v${version}/${digest.slice(0, 8)} is not an assigned snapshot`,
+      );
+    }
+
+    // Watermark moves forward only. A late/duplicate ack for an older or the
+    // same version is recorded as an event but cannot roll anything back.
+    if (version > rec.ackedVersion) {
+      rec.ackedVersion = version;
+      rec.ackedDigest = digest;
+    }
+
+    // Confirm precisely the releases this delivery actually covered. A
+    // release gated after this snapshot was produced stays pending even if
+    // it happens to be gated now; confirmation only ever fills gaps.
+    const covered = s.coverage[instanceId]?.[version] ?? [];
+    for (const rid of covered) {
+      const r = s.releases[rid];
+      if (r && r.ackedVersions[instanceId] === undefined) {
+        r.ackedVersions[instanceId] = version;
+      }
+    }
   }
 
   private writeBlob(config: Config): string {
@@ -421,29 +482,46 @@ export class Store {
     );
   }
 
+  /**
+   * Durably record an instance confirmation.
+   *
+   * Tolerant of acks that lag behind the current target: any ack for an
+   * assigned (version, digest) snapshot is accepted and persisted, but the
+   * confirmation watermark and per-release progress only move forward.
+   */
   recordAck(instanceId: string, version: number, digest: string): void {
     const rec = this.state.instances[instanceId];
     if (!rec) throw new Error(`unknown instance ${instanceId}`);
-    // Reject acks that do not describe the current assigned target.
-    const target = this.state.targets[instanceId];
-    if (version !== target.version || digest !== target.digest) {
+    const knownDigest = this.state.versions[instanceId]?.[version];
+    if (knownDigest === undefined || knownDigest !== digest) {
       throw new Error(
-        `ack mismatch for ${instanceId}: got v${version}/${digest.slice(0, 8)}, target v${target.version}/${target.digest.slice(0, 8)}`,
+        `ack mismatch for ${instanceId}: v${version}/${digest.slice(0, 8)} is not an assigned snapshot`,
       );
     }
     this.append(
       { type: 'ack', at: nowMs(), instanceId, version, digest },
       () => {
-        rec.ackedVersion = version;
-        rec.ackedDigest = digest;
-        for (const rid of this.state.releaseOrder) {
-          const r = this.state.releases[rid];
-          if (r.gatedInstances.includes(instanceId) && r.ackedVersions[instanceId] === undefined) {
-            r.ackedVersions[instanceId] = version;
-          }
-        }
+        Store.applyAck(this.state, instanceId, version, digest);
       },
     );
+  }
+
+  /**
+   * Test hook: drop the publisher-side memory of this instance's last
+   * confirmation (the instance itself keeps the installed config). No event
+   * is appended, so it purely simulates a confirmation that was lost in
+   * flight after the delivery had been applied.
+   */
+  forgetAckForTest(instanceId: string): { version: number; digest: string } {
+    const rec = this.state.instances[instanceId];
+    if (!rec) throw new Error(`unknown instance ${instanceId}`);
+    const previous = { version: rec.ackedVersion, digest: rec.ackedDigest ?? '' };
+    rec.ackedVersion = 0;
+    rec.ackedDigest = this.state.versions[instanceId]?.[0] ?? null;
+    for (const rid of this.state.releaseOrder) {
+      delete this.state.releases[rid].ackedVersions[instanceId];
+    }
+    return previous;
   }
 
   touchInstance(instanceId: string): void {
@@ -537,7 +615,9 @@ export class Store {
         const v = r.ackedVersions[id];
         if (v === undefined) {
           acked[id] = null;
-          pending.push(id);
+          // A withdrawn release is no longer part of any delivery, so its
+          // unconfirmed gates do not count as outstanding batch progress.
+          if (r.status !== 'withdrawn') pending.push(id);
         } else {
           acked[id] = v;
         }

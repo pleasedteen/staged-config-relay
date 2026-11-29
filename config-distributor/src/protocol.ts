@@ -68,8 +68,9 @@ export interface ReconcileMessage {
   targetVersion: number;
   targetDigest: string;
   /**
-   * Version whose full snapshot the server is diffing against. The instance
-   * must refuse if its own current version differs.
+   * Snapshot version the server diffed from. Informational only: the digest
+   * exchange is the authority for the instance's actual content, so a stale
+   * baseVersion never blocks convergence.
    */
   baseVersion: number;
   /** Null means "the baseline is already the target": confirm only. */
@@ -104,8 +105,17 @@ export type ServerToAgent =
 export interface AckMessage {
   kind: 'ack';
   instanceId: string;
+  /** Target version this ack is answering. */
   version: number;
+  /** Target digest this ack is answering (empty on rejected acks). */
   digest: string;
+  /**
+   * What the instance actually holds right now. Lets the server converge a
+   * session on the same connection after a lost confirmation or a rejected
+   * delivery, without waiting for a fresh hello/reconnect.
+   */
+  currentVersion?: number;
+  currentDigest?: string;
   rejected?: boolean;
   rejectReason?: string;
 }
@@ -180,6 +190,28 @@ export interface StalePushRequest {
   version: number;
 }
 
+/**
+ * Test/integration hook: forget the publisher-side confirmation of one
+ * connected instance (in memory only). The instance keeps its installed
+ * config, reproducing a confirmation lost after the delivery was applied.
+ */
+export interface ForgetAckRequest {
+  kind: 'forget-ack';
+  instanceId: string;
+}
+
+/**
+ * Test/integration hook: feed an ack for a specific historical (version,
+ * digest) through the normal ack pipeline. Used to prove acks arriving
+ * behind the current target neither roll back the watermark nor get lost.
+ */
+export interface TestAckRequest {
+  kind: 'test-ack';
+  instanceId: string;
+  version: number;
+  digest: string;
+}
+
 export interface StatusRequest {
   kind: 'status';
 }
@@ -195,6 +227,8 @@ export type ControlRequest =
   | ProgressRequest
   | ReadConfigRequest
   | StalePushRequest
+  | ForgetAckRequest
+  | TestAckRequest
   | StatusRequest;
 
 export interface BatchProgress {

@@ -52,7 +52,7 @@
 - 撤回：把该发布从折叠集合里移除并重算目标，其他发布的影响原样保留。
 - 每次目标内容真正变化才分配一个新的单调递增版本号（内容不变则复用版本）。
 
-### 1.4 重连对账协议（保证传输极小）
+### 1.4 重连/在线对账协议（保证传输极小）
 
 帧格式统一为 `uint32 BE 长度 + UTF-8 JSON`，每个帧的 4 字节头也计入字节。
 
@@ -63,12 +63,24 @@
      只发送净差异（增 / 改 / 删的键）；
    - 摘要无法识别的极端情况，退化为发送**一整份快照**（仍有界）。
 3. 实例本地应用 diff，重新计算 sha256，与目标摘要一致后原子落盘并回 `ack`。
-4. **版本严格单调**：任何 `targetVersion <= 当前版本` 的迟到交付都被拒绝
-   （回一个 `rejected ack`，本地状态不变）。同版本同摘要的确认型消息是幂等的。
+4. **实例生效版本严格单调**：任何 `targetVersion < 当前版本` 的迟到交付都被拒绝
+   （回一个带 `currentVersion/currentDigest` 的 `rejected ack`，本地状态不变）。
+   同版本同摘要的确认型消息是幂等的。
+5. **同连接自动收敛**：每个 ack（含拒绝）都附带实例此刻真实持有的
+   `currentVersion/currentDigest`。服务端据此在**同一条 TCP 连接**上重新对账，
+   因此确认丢失、连续快速放行（新增键尚未确认又放行删除该键）等场景都无需人工
+   干预、无需重启即可收敛到最终目标。
+6. **确认水位只升不降**：服务端接受任何指向"已分配 (版本, 摘要) 快照"的确认，
+   包括落后于当前目标的迟到确认；它会被持久化进事件日志，但确认水位与各批次
+   进度只允许前进。迟到的配置交付不能回退实例生效版本，迟到的确认也不能回退
+   发布端确认水位。
+7. **批次进度只计实际覆盖**：每个目标版本记录其整份快照真正折叠了哪些发布
+   （`coverage`）。一次确认只把该版本覆盖的发布标记为已确认；在该快照之后才
+   放行的发布保持待确认，撤回的发布不再计入待确认进度。
 
 > 因为是"当前内容 → 目标内容"的净 diff，断联期间哪怕发生了上百次目标变更，
 > 只要最终大值都恢复了，重连时就只传输真正剩下的短键差异。验证场景里
-> 103 次变更后的重连，双向应用层字节合计只有 **587 字节**（预算 32 KiB）。
+> 103 次变更后的重连，双向应用层字节合计只有 **691 字节**（预算 32 KiB）。
 
 ---
 
@@ -177,8 +189,8 @@ node dist/instance-main.js --id svc-a --port 7801 --state-dir ./data/instances
 # 等价于：npm run build && node dist/verify.js
 ```
 
-固定种子、完全可复现，约 **5 秒**完成（预算 80 秒），退出码 0 表示全部通过。
-它会在 `verify-run/` 下生成全部持久化产物并覆盖以下 30 项检查：
+固定种子、完全可复现，约 **7 秒**完成（预算 80 秒），退出码 0 表示全部通过。
+它会在 `verify-run/` 下生成全部持久化产物并覆盖以下 44 项检查：
 
 | 阶段 | 覆盖内容 |
 | --- | --- |
@@ -189,22 +201,23 @@ node dist/instance-main.js --id svc-a --port 7801 --state-dir ./data/instances
 | 4 | 撤回只移除该发布影响，其他发布继续生效 |
 | 5 | 实例断联时仍能读到完整的、带版本的整份配置 |
 | 6 | 迟到的低版本交付被实例拒绝，生效版本不回退 |
-| 7 | 断联期 103 次目标变化；重连收敛且双向字节 ≤ 32 KiB（实测约 0.6 KiB） |
+| 7 | 断联期 103 次目标变化；重连收敛且双向字节 ≤ 32 KiB（实测约 0.7 KiB） |
 | 8 | 大值全部逐字节恢复；最终配置与夹具预测完全一致；真实差异恰为 4 个短键 |
 | 9 | 中间件与实例双双 `SIGKILL` 后恢复，状态无撕裂、目标重新收敛 |
+| 10 | 确认丢失后同连接自愈；新增键未确认又放行删除自动收敛；状态同时显示最近确认与待确认目标；落后确认持久化且重启可查、不回退水位；批次进度只计实际覆盖；撤回批次不计待确认 |
 
 输出包含可读的**批次进度表**、**逐实例配置核对结果**和**传输字节数**，例如：
 
 ```
-[7] 103 target changes while disconnected then bounded reconnect
-  ✓ disconnected instance accumulated >100 pending target versions
-  ✓ reconnect bidirectional application bytes <= 32 KiB
-  ✓ the large payload never crossed the wire ...
+[10] online reconciliation: lost confirmations converge without manual action
+  ✓ lost confirmation re-converged on the same connection (no restart, no manual step)
+  ✓ add-then-delete converges to the final target with the key removed ...
+  ✓ late confirmation never rolls the publisher watermark back ...
 
 ================ summary ================
-checks passed=30 failed=0
-reconnect bytes for svc-c: 587 total (instance->server 275 B, server->instance 312 B; budget 32768)
-elapsed=4601ms (budget 80000ms)
+checks passed=44 failed=0
+reconnect bytes for svc-c: 691 total (instance->server 362 B, server->instance 329 B; budget 32768)
+elapsed=6476ms (budget 80000ms)
 ```
 
 查看夹具本身：
@@ -227,5 +240,15 @@ node dist/fixtures-cli.js --out /tmp/fixture   # 导出初始配置与场景说�
 - **为什么同版本确认是幂等的？** 实例初始就在 v0，首条消息必然是
   "目标 v0 = 当前 v0"的确认；把它误判成回退会导致永远无法完成首次握手。
   真正的回退判定是 `targetVersion < 当前版本`（或等版本但摘要不一致）。
+- **为什么确认可以落后于目标，却不能回退水位？** 确认丢失或重连竞争时，
+  到达的 ack 常对应一个比当前目标更旧的版本。拒绝它会让该次交付永远无法
+  记账；正确做法是接受任何指向"已分配快照"的确认并持久化，但确认水位
+  （`ackedVersion`）与各批次进度只允许前进，因此迟到确认只补缺口、不回退。
+- **为什么按版本记录 coverage 而不是"放行即待确认"？** 一次目标快照只折叠
+  了当时已放行且未撤回的发布。确认某个版本时只标记该版本真正覆盖的批次，
+  后来才放行的发布不会被一次旧确认冒领，撤回的发布也不再挂在待确认里。
+- **为什么 ack 要带实例当前版本/摘要？** 服务端据此在同一条连接上得知实例
+  的真实内容，被拒绝的交付或丢失的确认都能立即触发一次新的净 diff 对账，
+  不必等实例断开重连，也不需要值班员人工介入。
 - **为什么控制握手不回包？** 控制连接保持严格的"一请求一响应"，客户端读到
   第一帧就一定是业务结果，避免握手包与业务包错位。

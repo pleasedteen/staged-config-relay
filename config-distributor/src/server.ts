@@ -11,8 +11,13 @@
  *   3. otherwise the server diffs the target against the snapshot version
  *      matching that digest (content-addressed) and sends only the diff;
  *   4. an unknown digest falls back to one full snapshot;
- *   5. the instance persists atomically, then acks; versions are strictly
- *      monotonic on the instance, so late/lower-version deliveries are rejected.
+ *   5. the instance persists atomically, then acks; its effective versions
+ *      stay strictly monotonic, so late/lower-version deliveries are rejected.
+ *
+ * Every ack (rejected or not) carries the instance's current version/digest,
+ * so a lost confirmation or a rejected delivery triggers a fresh reconcile on
+ * the SAME connection: sessions converge to the latest target automatically,
+ * with neither a reconnect nor manual intervention.
  */
 import * as net from 'net';
 import { randomUUID } from 'crypto';
@@ -163,20 +168,36 @@ export class ConfigServer {
       case 'ack': {
         const session = this.sessions.get(msg.instanceId);
         if (msg.rejected) {
-          // The instance refused a rollback/late delivery; nothing is recorded.
-          // Its current effective version stays untouched.
+          // The instance refused a rollback/late delivery and reports what it
+          // actually holds. Refresh the session's view and, on this very same
+          // connection, reconcile again from that real content so the session
+          // converges to the current target without any manual intervention.
           this.emitLog(`reject`, {
             instance: msg.instanceId,
             version: msg.version,
             reason: msg.rejectReason,
           });
+          if (session && msg.currentDigest !== undefined && msg.currentVersion !== undefined) {
+            session.currentVersion = msg.currentVersion;
+            session.currentDigest = msg.currentDigest;
+            const target = this.store.getTarget(msg.instanceId);
+            if (target.digest !== msg.currentDigest) {
+              this.reconcile(session);
+            }
+          }
           return;
         }
         try {
           this.store.recordAck(msg.instanceId, msg.version, msg.digest);
           if (session) {
-            session.currentVersion = msg.version;
-            session.currentDigest = msg.digest;
+            session.currentVersion = msg.currentVersion ?? msg.version;
+            session.currentDigest = msg.currentDigest ?? msg.digest;
+            // A confirmation may lag the current target (lost ack, rapid
+            // gating): chase the newest target on the same connection.
+            const target = this.store.getTarget(msg.instanceId);
+            if (target.digest !== session.currentDigest) {
+              this.reconcile(session);
+            }
           }
         } catch (err) {
           this.emitLog(`ack-error`, { instance: msg.instanceId, error: (err as Error).message });
@@ -326,6 +347,23 @@ export class ConfigServer {
           const session = this.sessions.get(req.instanceId);
           if (!session) throw new Error(`instance ${req.instanceId} is not connected`);
           session.conn.send({ kind: 'stale-push', targetVersion: req.version } as ServerToAgent);
+          reply({ kind: 'ok' });
+          return;
+        }
+        case 'forget-ack': {
+          // Test hook: lose the publisher-side confirmation while the instance
+          // keeps its installed config, then reconcile on the same connection.
+          const session = this.sessions.get(req.instanceId);
+          if (!session) throw new Error(`instance ${req.instanceId} is not connected`);
+          this.store.forgetAckForTest(req.instanceId);
+          reply({ kind: 'ok' });
+          this.reconcile(session);
+          return;
+        }
+        case 'test-ack': {
+          // Test hook: feed a possibly-behind historical ack through the same
+          // durable pipeline as a real one.
+          this.store.recordAck(req.instanceId, req.version, req.digest);
           reply({ kind: 'ok' });
           return;
         }

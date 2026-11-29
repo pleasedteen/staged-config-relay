@@ -14,7 +14,11 @@
  *      target converges with <=32 KiB of bidirectional application bytes;
  *   8. final state: every large value restored, exactly 1-4 real short diffs;
  *   9. SIGKILL recovery of both server and an instance;
- *  10. readable batch progress and per-instance config checks throughout.
+ *  10. online reconciliation under lost confirmations: an add whose ack is
+ *      lost followed by a delete of the same key converges on the same
+ *      connection; status shows both the last ack and the pending target;
+ *      behind-target acks are durable across restart and never roll the
+ *      watermark back; batch progress counts only covered deliveries.
  *
  * svc-c is deliberately kept at version 0 until phase 7 so the disconnect
  * scenario is clean: its reconnect baseline is the untouched initial config.
@@ -585,6 +589,152 @@ async function main(): Promise<void> {
     'restarted instance kept and re-reported its persisted effective config',
     digestConfig(aState.config) === aRead.digest && aState.version === aRead.version,
   );
+
+  // --- 10. online reconcile: lost ack, add-then-delete, watermark safety ----
+  console.log('\n[10] online reconciliation: lost confirmations converge without manual action');
+  // svc-b is a clean, still-connected peer for the same-connection scenarios.
+  const peer = 'svc-b';
+  const addId = await createRelease([{ key: 'short/online-new', value: 'v1' }], 'online add');
+  await gate(addId, [peer]);
+  await waitAcked(peer);
+  check('new-key release installed on the instance', 'short/online-new' in readInstanceState(peer).config);
+
+  // Simulate the confirmation being lost after install (instance keeps the
+  // config); the server must reconcile again on the very same connection.
+  await callServer(HOST, PORT, { kind: 'forget-ack', instanceId: peer });
+  await waitFor(
+    'same-connection self-heal after a lost confirmation',
+    async () => {
+      const q = await progress();
+      const ins = q.instances.find((i) => i.id === peer);
+      return !!ins && ins.connected && ins.ackedVersion === ins.targetVersion;
+    },
+    8000,
+  );
+  check('lost confirmation re-converged on the same connection (no restart, no manual step)', true);
+
+  // Then gate the delete of the same key while still connected: add then
+  // delete must both settle to the final target automatically.
+  const delId = await createRelease([{ key: 'short/online-new' }], 'online delete');
+  await gate(delId, [peer]);
+  await waitAcked(peer);
+  check(
+    'add-then-delete converges to the final target with the key removed',
+    !('short/online-new' in readInstanceState(peer).config),
+  );
+  const progDel = await progress();
+  const addBatch = progDel.batches.find((b) => b.releaseId === addId)!;
+  const delBatch = progDel.batches.find((b) => b.releaseId === delId)!;
+  check(
+    'progress counts only the batches each delivery actually covered',
+    addBatch.acked[peer] !== null && delBatch.acked[peer] !== null
+      && addBatch.pending.length === 0 && delBatch.pending.length === 0,
+  );
+
+  // Two gates fired back-to-back race each other on one connection; the
+  // later-created release must still win via reject-and-re-reconcile.
+  const raceA = await createRelease([{ key: 'short/online-race', value: 'first' }], 'race first');
+  const raceB = await createRelease([{ key: 'short/online-race', value: 'second' }], 'race second');
+  await gate(raceA, [peer]);
+  await gate(raceB, [peer]);
+  await waitAcked(peer);
+  check(
+    'rapid successive gates self-heal on one connection and the later release wins',
+    readInstanceState(peer).config['short/online-race'] === 'second',
+  );
+
+  // Instance status shows BOTH the last valid ack and the pending target.
+  hardKill(procs['svc-b']!);
+  await waitFor(
+    'svc-b marked disconnected for the dual-status check',
+    async () => !(await progress()).instances.find((i) => i.id === 'svc-b')?.connected,
+    5000,
+  );
+  const pendId = await createRelease([{ key: 'short/online-pending', value: 'x' }], 'pending offline');
+  await gate(pendId, ['svc-b']);
+  const dual = (await progress()).instances.find((i) => i.id === 'svc-b')!;
+  check(
+    'status exposes both the last valid confirmation and the pending target',
+    dual.ackedVersion < dual.targetVersion && dual.ackedDigest !== null,
+    `acked=v${dual.ackedVersion} target=v${dual.targetVersion}`,
+  );
+
+  // A late/behind-target ack must be durable yet never roll the watermark back.
+  const wmBefore = (await progress()).instances.find((i) => i.id === peer)!.ackedVersion;
+  const tgBefore = (await progress()).instances.find((i) => i.id === peer)!.targetVersion;
+  const ackEventsBefore = fs
+    .readFileSync(path.join(SERVER_DIR, 'events.log'), 'utf8')
+    .split('\n')
+    .filter((l) => l.includes('"type":"ack"')).length;
+  const lateAck = await callServer(HOST, PORT, {
+    kind: 'test-ack',
+    instanceId: peer,
+    version: 0,
+    digest: initialDigest,
+  });
+  check('a confirmation arriving behind the target is accepted, not rejected', lateAck.kind === 'ok');
+  const afterLate = (await progress()).instances.find((i) => i.id === peer)!;
+  check(
+    'late confirmation never rolls the publisher watermark back',
+    afterLate.ackedVersion === wmBefore && afterLate.targetVersion === tgBefore,
+    `acked=v${afterLate.ackedVersion} target=v${afterLate.targetVersion}`,
+  );
+  const ackEventsAfter = fs
+    .readFileSync(path.join(SERVER_DIR, 'events.log'), 'utf8')
+    .split('\n')
+    .filter((l) => l.includes('"type":"ack"')).length;
+  check('the behind-target confirmation was durably appended to the event log', ackEventsAfter === ackEventsBefore + 1);
+
+  // Restart the middleware: a confirmation behind the target stays queryable.
+  hardKill(server2);
+  await sleep(300);
+  const server3 = startServer();
+  await waitFor('third server recovered', async () =>
+    !!findLine(server3, (o) => o.event === 'server-started'), 8000);
+  const replayed = (await progress()).instances.find((i) => i.id === peer)!;
+  check(
+    'after restart the lagging confirmation is retained and the watermark is unchanged',
+    replayed.ackedVersion === wmBefore && replayed.targetVersion === tgBefore,
+    `acked=v${replayed.ackedVersion} target=v${replayed.targetVersion}`,
+  );
+  // The specific behind-target (v0) confirmation must still be present in the
+  // replayed log. New reconnect acks may append afterwards, so match on the
+  // exact event content rather than comparing the total event count.
+  const replayedLog = fs.readFileSync(path.join(SERVER_DIR, 'events.log'), 'utf8');
+  const lateAckEvent = JSON.stringify({ type: 'ack', instanceId: peer, version: 0, digest: initialDigest });
+  check(
+    'the late behind-target confirmation itself survives replay and stays queryable',
+    replayedLog.split('\n').some((line) => line.includes('"type":"ack"') && line.includes(`"instanceId":"${peer}"`)
+      && line.includes('"version":0') && line.includes(`"digest":"${initialDigest}"`)),
+    lateAckEvent.slice(0, 48),
+  );
+
+  // Bring the offline peer back: its persisted effective version is kept and
+  // it converges to the pending target on reconnect, no manual operation.
+  procs['svc-b'] = startInstance('svc-b');
+  await waitAcked('svc-b');
+  check(
+    'restarted instance converges to the pending target automatically',
+    readInstanceState('svc-b').config['short/online-pending'] === 'x',
+  );
+
+  // A withdrawn, never-confirmed batch must not count as outstanding progress.
+  // Gate it to the currently-offline svc-c so no confirmation can land, then
+  // withdraw it before the instance reconnects.
+  hardKill(procs['svc-c']!);
+  await waitFor(
+    'svc-c marked disconnected for the withdrawn-batch check',
+    async () => !(await progress()).instances.find((i) => i.id === 'svc-c')?.connected,
+    5000,
+  );
+  const wdId = await createRelease([{ key: 'short/online-withdraw', value: 'z' }], 'withdrawn batch');
+  await gate(wdId, ['svc-c']);
+  await callServer(HOST, PORT, { kind: 'withdraw', releaseId: wdId });
+  const wdBatch = (await progress()).batches.find((b) => b.releaseId === wdId)!;
+  check('a withdrawn unconfirmed batch is not reported as pending', wdBatch.pending.length === 0);
+  // Reconnect svc-c so the final state is clean and it converges anyway.
+  procs['svc-c'] = startInstance('svc-c');
+  await waitAcked('svc-c');
 
   await printProgress('final batch progress');
 

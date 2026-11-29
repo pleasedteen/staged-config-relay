@@ -22,7 +22,7 @@ const opt = (name: string, fallback?: string): string => {
   return i >= 0 && i + 1 < rest.length ? rest[i + 1]! : (fallback as string);
 };
 const has = (name: string): boolean => rest.includes(`--${name}`);
-const valueFlags = new Set(['--set', '--delete', '--note', '--instances', '--port', '--host', '--file']);
+const valueFlags = new Set(['--set', '--delete', '--note', '--instances', '--port', '--host', '--file', '--version', '--digest']);
 const positional: string[] = [];
 for (let i = 0; i < rest.length; i++) {
   const token = rest[i]!;
@@ -101,9 +101,25 @@ async function main(): Promise<void> {
       request = { kind: 'stale-push', instanceId, version };
       break;
     }
+    case 'forget-ack': {
+      const instanceId = positional[0];
+      if (!instanceId) throw new Error('usage: forget-ack <instanceId>');
+      request = { kind: 'forget-ack', instanceId };
+      break;
+    }
+    case 'test-ack': {
+      const instanceId = positional[0];
+      const version = Number(opt('version'));
+      const digest = opt('digest');
+      if (!instanceId || !Number.isInteger(version) || !digest) {
+        throw new Error('usage: test-ack <instanceId> --version <n> --digest <hex>');
+      }
+      request = { kind: 'test-ack', instanceId, version, digest };
+      break;
+    }
     default:
       process.stderr.write(
-        'commands: status | releases | create | gate | pause | resume | withdraw | read | stale-push\n',
+        'commands: status | releases | create | gate | pause | resume | withdraw | read | stale-push | forget-ack | test-ack\n',
       );
       process.exit(2);
   }

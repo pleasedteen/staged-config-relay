@@ -11,7 +11,9 @@
  * On reconnect it only proves its digest/version; the server sends either a
  * small diff, a confirmation-only reconcile, or (rarely) a full snapshot.
  * Any delivery whose target version is not strictly newer than the local
- * version is rejected as a rollback attempt.
+ * version is rejected as a rollback attempt. Both normal and rejected acks
+ * report the instance's real current version/digest, letting the server
+ * re-reconcile on the same connection after a lost confirmation or a race.
  */
 import * as net from 'net';
 import * as readline from 'readline';
@@ -178,6 +180,8 @@ export class ServiceInstance {
       instanceId: this.opts.id,
       version,
       digest: '',
+      currentVersion: this.state.version,
+      currentDigest: this.state.digest,
       rejected: true,
       rejectReason: reason,
     };
@@ -265,6 +269,8 @@ export class ServiceInstance {
       instanceId: this.opts.id,
       version: this.state.version,
       digest: this.state.digest,
+      currentVersion: this.state.version,
+      currentDigest: this.state.digest,
     };
     conn.send(ack);
     this.report({ event: 'acked', version: this.state.version });
