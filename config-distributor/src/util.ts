@@ -3,8 +3,77 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Config, ConfigOp } from './protocol';
 
-/** Canonical sha256 over a full config object. Key order independent. */
-export function digestConfig(config: Config): string {
+// ---------------------------------------------------------------------------
+// Null-prototype config objects
+// ---------------------------------------------------------------------------
+//
+// A config is a string -> string map. Storing it on a plain object makes
+// special keys such as "__proto__" behave differently from ordinary keys
+// (an assignment can mutate Object.prototype; a later read may come back from
+// the prototype chain instead of the own entry). Every config in the system
+// is therefore kept on an object with no prototype.
+
+/** Create an empty config map that safely accepts "__proto__" and friends. */
+export function emptyConfig(): Config {
+  return Object.create(null) as Config;
+}
+
+/**
+ * Turn any parsed JSON object into a safe config map. Own enumerable string
+ * entries are copied verbatim; the prototype chain is dropped. Keys and values
+ * that are not strings are rejected instead of coerced.
+ */
+export function normalizeConfig(input: unknown): Config {
+  const out = emptyConfig();
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('config must be a JSON object of string keys to string values');
+  }
+  for (const key of Object.keys(input as Record<string, unknown>)) {
+    const value = (input as Record<string, unknown>)[key];
+    if (typeof value !== 'string') {
+      throw new Error(`config value for key ${JSON.stringify(key)} must be a string`);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Validate one operation: non-empty string key, string value or a delete. */
+export function validateOps(ops: unknown): asserts ops is ConfigOp[] {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new Error('a release must contain at least one operation');
+  }
+  for (const op of ops) {
+    if (op === null || typeof op !== 'object') {
+      throw new Error('every operation must be an object {key, value?}');
+    }
+    const o = op as Record<string, unknown>;
+    if (typeof o.key !== 'string' || o.key.length === 0) {
+      throw new Error('every operation needs a non-empty string key');
+    }
+    // An explicit undefined / missing value means "delete"; any present value
+    // must be a string so it survives verbatim on the wire and on disk.
+    if (!(o.value === undefined || typeof o.value === 'string')) {
+      throw new Error(`value for key ${JSON.stringify(o.key)} must be a string or omitted`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Digests
+// ---------------------------------------------------------------------------
+
+/**
+ * Legacy digest (format v1), retained byte-for-byte for mixed-version
+ * interoperability with peers that have not been upgraded.
+ *
+ * KNOWN AMBIGUITY: the framing is just marker strings inside a concatenated
+ * stream, so a key or value that itself contains the markers can produce the
+ * same digest for two distinct configs. New code must never use this digest
+ * to decide whether two configs are equal; use {@link digestConfigV2} for
+ * that. v1 is computed only when talking to an old peer.
+ */
+export function digestConfigV1(config: Config): string {
   const keys = Object.keys(config).sort();
   const h = createHash('sha256');
   for (const k of keys) {
@@ -17,11 +86,50 @@ export function digestConfig(config: Config): string {
   return h.digest('hex');
 }
 
-export function cloneConfig(config: Config): Config {
-  return { ...config };
+/**
+ * Current digest (format v2): length-prefixed canonical encoding.
+ *
+ *   sha256( concat over sorted keys of
+ *             uint32BE(keylen) || keyUtf8 || uint32BE(vallen) || valueUtf8 )
+ *
+ * The explicit lengths make the encoding injective: no content of a key or
+ * value (NUL bytes, marker text, "__proto__", separator characters, ...) can
+ * be re-parsed as framing, so two distinct configs always get two distinct
+ * digests. Key order remains irrelevant because keys are sorted first.
+ */
+export function digestConfigV2(config: Config): string {
+  const keys = Object.keys(config).sort();
+  const h = createHash('sha256');
+  for (const k of keys) {
+    const keyBytes = Buffer.from(k, 'utf8');
+    const valueBytes = Buffer.from(config[k] as string, 'utf8');
+    const lenPrefix = Buffer.alloc(8);
+    lenPrefix.writeUInt32BE(keyBytes.length, 0);
+    lenPrefix.writeUInt32BE(valueBytes.length, 4);
+    h.update(lenPrefix);
+    h.update(keyBytes);
+    h.update(valueBytes);
+  }
+  return h.digest('hex');
 }
 
-/** Apply a set of operations onto a config, returning a new object. */
+/** Current canonical digest used for all equality decisions and storage. */
+export function digestConfig(config: Config): string {
+  return digestConfigV2(config);
+}
+
+export function cloneConfig(config: Config): Config {
+  const out = emptyConfig();
+  for (const k of Object.keys(config)) out[k] = config[k];
+  return out;
+}
+
+/**
+ * Apply a set of operations onto a config, returning a new null-prototype
+ * object. A missing/undefined value deletes the key; a string value sets it
+ * verbatim. "__proto__" and any other special key is handled as an ordinary
+ * own property because the target has no prototype.
+ */
 export function applyOps(base: Config, ops: ConfigOp[]): Config {
   const out = cloneConfig(base);
   for (const op of ops) {

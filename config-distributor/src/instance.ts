@@ -5,13 +5,20 @@
  * restarted independently of the middleware and of other instances.
  *
  * Durable local state (atomic write, survives SIGKILL):
- *   state.json = { version, digest, config }
+ *   state-<id>.json = { schemaVersion, version, digest, digestV1, config }
  *
  * While disconnected the instance keeps serving its last effective config.
- * On reconnect it only proves its digest/version; the server sends either a
- * small diff, a confirmation-only reconcile, or (rarely) a full snapshot.
+ * On reconnect it proves its version plus the v2 digest (and the legacy v1
+ * digest for un-upgraded servers); the server sends either a small diff, a
+ * confirmation-only reconcile, or (rarely) a full snapshot.
+ *
  * Any delivery whose target version is not strictly newer than the local
- * version is rejected as a rollback attempt.
+ * version is rejected as a rollback attempt. Confirmation-only messages at
+ * the same version and same digest stay idempotent.
+ *
+ * In-place upgrade: a state file written by generation 1 is loaded as-is,
+ * its v2 digest is recomputed locally, and the file is rewritten under the
+ * new schema without resetting the version or the effective config.
  */
 import * as net from 'net';
 import * as readline from 'readline';
@@ -24,12 +31,26 @@ import {
   ServerToAgent,
 } from './protocol';
 import { FrameConnection } from './frames';
-import { applyOps, atomicWriteFileSync, digestConfig, ensureDir, readJsonFile } from './util';
+import {
+  applyOps,
+  atomicWriteFileSync,
+  digestConfigV1,
+  digestConfigV2,
+  ensureDir,
+  normalizeConfig,
+  readJsonFile,
+} from './util';
+
+const INSTANCE_SCHEMA_VERSION = 2;
 
 interface PersistedInstanceState {
+  schemaVersion?: number;
   instanceId: string;
   version: number;
+  /** Current unambiguous v2 digest (self-healed when loading an old file). */
   digest: string;
+  /** Legacy v1 digest, kept for talking to an un-upgraded server. */
+  digestV1?: string;
   config: Config;
 }
 
@@ -59,17 +80,38 @@ export class ServiceInstance {
     this.opts = opts;
     ensureDir(opts.stateDir);
     this.stateFile = path.join(opts.stateDir, `state-${opts.id}.json`);
+    const safeInitial = normalizeConfig(opts.initialConfig);
     const initial: PersistedInstanceState = {
+      schemaVersion: INSTANCE_SCHEMA_VERSION,
       instanceId: opts.id,
       version: 0,
-      digest: digestConfig(opts.initialConfig),
-      config: opts.initialConfig,
+      digest: digestConfigV2(safeInitial),
+      digestV1: digestConfigV1(safeInitial),
+      config: safeInitial,
     };
     const persisted = readJsonFile<PersistedInstanceState | null>(this.stateFile, null);
-    this.state = persisted ?? initial;
-    // Self-heal a digest even if an older file format lacked it.
-    if (this.state.digest !== digestConfig(this.state.config)) {
-      this.state.digest = digestConfig(this.state.config);
+    if (persisted) {
+      // Normalize onto a null-prototype map so special keys stay safe.
+      persisted.config = normalizeConfig(persisted.config);
+      this.state = persisted;
+      const v2 = digestConfigV2(this.state.config);
+      const v1 = digestConfigV1(this.state.config);
+      // In-place migration / self-heal: never reset version or config. If the
+      // stored v2 digest disagrees with the content the digest is repaired;
+      // the server is still told the truthful content on the next hello.
+      let needsRewrite = false;
+      if (this.state.digest !== v2 || this.state.digestV1 !== v1) {
+        this.state.digest = v2;
+        this.state.digestV1 = v1;
+        needsRewrite = true;
+      }
+      if (this.state.schemaVersion !== INSTANCE_SCHEMA_VERSION) {
+        this.state.schemaVersion = INSTANCE_SCHEMA_VERSION;
+        needsRewrite = true;
+      }
+      if (needsRewrite) this.persist();
+    } else {
+      this.state = initial;
       this.persist();
     }
   }
@@ -83,6 +125,7 @@ export class ServiceInstance {
   }
 
   private persist(): void {
+    this.state.schemaVersion = INSTANCE_SCHEMA_VERSION;
     atomicWriteFileSync(this.stateFile, JSON.stringify(this.state));
   }
 
@@ -115,7 +158,10 @@ export class ServiceInstance {
         kind: 'hello',
         instanceId: this.opts.id,
         version: this.state.version,
-        digest: this.state.digest,
+        // Legacy field first: an old server reads this and ignores the rest.
+        digest: this.state.digestV1 ?? digestConfigV1(this.state.config),
+        digestV2: this.state.digest,
+        protocolVersion: 2,
       };
       conn.send(hello);
       this.report({ event: 'connected', version: this.state.version });
@@ -164,7 +210,8 @@ export class ServiceInstance {
           kind: 'live-config-response',
           reqId: msg.reqId,
           version: this.state.version,
-          digest: this.state.digest,
+          digest: this.state.digestV1 ?? digestConfigV1(this.state.config),
+          digestV2: this.state.digest,
           config: this.state.config,
         } as AgentToServer);
         return;
@@ -185,6 +232,21 @@ export class ServiceInstance {
     this.report({ event: 'rejected', targetVersion: version, reason });
   }
 
+  /**
+   * The digest the instance requires the resulting config to have. A
+   * generation-2 server sends the unambiguous v2 digest; a legacy server only
+   * sends the v1 digest, in which case that is the best available check.
+   */
+  private requiredDigest(msg: { targetDigest: string; targetDigestV2?: string }): {
+    digest: string;
+    useV2: boolean;
+  } {
+    if (typeof msg.targetDigestV2 === 'string' && msg.targetDigestV2.length > 0) {
+      return { digest: msg.targetDigestV2, useV2: true };
+    }
+    return { digest: msg.targetDigest, useV2: false };
+  }
+
   private handleReconcile(
     conn: FrameConnection,
     msg: Extract<ServerToAgent, { kind: 'reconcile' }>,
@@ -192,7 +254,9 @@ export class ServiceInstance {
     if (msg.ops === null && msg.targetVersion === this.state.version) {
       // Idempotent confirmation: already on exactly this version. A digest
       // mismatch would mean the server's view diverges, which is an error.
-      if (this.state.digest !== msg.targetDigest) {
+      const { digest, useV2 } = this.requiredDigest(msg);
+      const local = useV2 ? this.state.digest : (this.state.digestV1 ?? digestConfigV1(this.state.config));
+      if (local !== digest) {
         this.reject(conn, msg.targetVersion, 'confirm-only reconcile digest mismatch');
         return;
       }
@@ -206,7 +270,9 @@ export class ServiceInstance {
     }
     if (msg.ops === null) {
       // No data path: the local content already equals the target.
-      if (this.state.digest !== msg.targetDigest) {
+      const { digest, useV2 } = this.requiredDigest(msg);
+      const local = useV2 ? this.state.digest : (this.state.digestV1 ?? digestConfigV1(this.state.config));
+      if (local !== digest) {
         this.reject(conn, msg.targetVersion, 'confirm-only reconcile digest mismatch');
         return;
       }
@@ -216,13 +282,15 @@ export class ServiceInstance {
       return;
     }
     const next = applyOps(this.state.config, msg.ops);
-    const nextDigest = digestConfig(next);
-    if (nextDigest !== msg.targetDigest) {
+    const nextV2 = digestConfigV2(next);
+    const { digest, useV2 } = this.requiredDigest(msg);
+    if (useV2 ? nextV2 !== digest : digestConfigV1(next) !== digest) {
       this.reject(conn, msg.targetVersion, 'reconcile produced an unexpected digest');
       return;
     }
     this.state.config = next;
-    this.state.digest = nextDigest;
+    this.state.digest = nextV2;
+    this.state.digestV1 = digestConfigV1(next);
     this.state.version = msg.targetVersion;
     this.persist();
     this.sendAck(conn);
@@ -236,13 +304,16 @@ export class ServiceInstance {
       this.reject(conn, msg.targetVersion, 'rollback: snapshot version is not newer');
       return;
     }
-    const nextDigest = digestConfig(msg.config);
-    if (nextDigest !== msg.targetDigest) {
+    const config = normalizeConfig(msg.config);
+    const nextV2 = digestConfigV2(config);
+    const { digest, useV2 } = this.requiredDigest(msg);
+    if (useV2 ? nextV2 !== digest : digestConfigV1(config) !== digest) {
       this.reject(conn, msg.targetVersion, 'snapshot digest mismatch');
       return;
     }
-    this.state.config = msg.config;
-    this.state.digest = nextDigest;
+    this.state.config = config;
+    this.state.digest = nextV2;
+    this.state.digestV1 = digestConfigV1(config);
     this.state.version = msg.targetVersion;
     this.persist();
     this.sendAck(conn);
@@ -264,7 +335,9 @@ export class ServiceInstance {
       kind: 'ack',
       instanceId: this.opts.id,
       version: this.state.version,
-      digest: this.state.digest,
+      // Legacy server only reads `digest`; both are always populated.
+      digest: this.state.digestV1 ?? digestConfigV1(this.state.config),
+      digestV2: this.state.digest,
     };
     conn.send(ack);
     this.report({ event: 'acked', version: this.state.version });

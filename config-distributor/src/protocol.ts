@@ -50,6 +50,17 @@ export interface InstanceInfo {
 
 export type Config = Record<string, string>;
 
+/**
+ * Wire-protocol generation.
+ *
+ * Generation 1 (legacy) identifies configs only by the ambiguous v1 digest.
+ * Generation 2 additionally carries the unambiguous length-framed v2 digest
+ * (every field named `*DigestV2`). A generation-2 peer always fills both the
+ * legacy and the v2 fields; a generation-1 peer never sends the v2 fields, so
+ * either side may be upgraded first and the two generations interoperate.
+ */
+export const PROTOCOL_VERSION = 2;
+
 // ---------------------------------------------------------------------------
 // Agent (service instance) wire messages
 // ---------------------------------------------------------------------------
@@ -59,14 +70,25 @@ export interface HelloMessage {
   instanceId: string;
   /** Currently effective version held locally. */
   version: number;
-  /** sha256 hex of the full local effective config. */
+  /**
+   * sha256 hex of the full local effective config using the legacy v1
+   * framing. Always populated (also by generation-2 peers) so an un-upgraded
+   * server can still reconcile.
+   */
   digest: string;
+  /** Unambiguous v2 digest; absent only when the sender is a legacy peer. */
+  digestV2?: string;
+  /** Protocol generation of the sender; absent means 1. */
+  protocolVersion?: number;
 }
 
 export interface ReconcileMessage {
   kind: 'reconcile';
   targetVersion: number;
+  /** Legacy v1 digest of the target config. */
   targetDigest: string;
+  /** Unambiguous v2 digest of the target config; absent for legacy senders. */
+  targetDigestV2?: string;
   /**
    * Version whose full snapshot the server is diffing against. The instance
    * must refuse if its own current version differs.
@@ -79,7 +101,10 @@ export interface ReconcileMessage {
 export interface SnapshotMessage {
   kind: 'snapshot';
   targetVersion: number;
+  /** Legacy v1 digest of the attached config. */
   targetDigest: string;
+  /** Unambiguous v2 digest of the attached config; absent for legacy senders. */
+  targetDigestV2?: string;
   config: Config;
 }
 
@@ -105,7 +130,10 @@ export interface AckMessage {
   kind: 'ack';
   instanceId: string;
   version: number;
+  /** Legacy v1 digest of the confirmed effective config. */
   digest: string;
+  /** Unambiguous v2 digest; absent only when the sender is a legacy peer. */
+  digestV2?: string;
   rejected?: boolean;
   rejectReason?: string;
 }
@@ -114,7 +142,10 @@ export interface LiveConfigResponse {
   kind: 'live-config-response';
   reqId: string;
   version: number;
+  /** Legacy v1 digest. */
   digest: string;
+  /** Unambiguous v2 digest; absent only when the sender is a legacy peer. */
+  digestV2?: string;
   config: Config;
 }
 
@@ -218,7 +249,10 @@ export interface ReadConfigResponse {
   kind: 'read-config-response';
   instanceId: string;
   version: number;
+  /** Legacy v1 digest. */
   digest: string;
+  /** Unambiguous v2 digest (always present from a generation-2 server). */
+  digestV2?: string;
   /** True when the value is the instance's own persisted config (offline ok). */
   source: 'server-snapshot' | 'instance-live';
   config: Config;

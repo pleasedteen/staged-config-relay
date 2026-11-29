@@ -6,11 +6,13 @@
   "type": "commonjs",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:legacy": "tsc -p legacy/tsconfig.json",
     "server": "node dist/server-main.js",
     "instance": "node dist/instance-main.js",
     "cli": "node dist/cli.js",
     "fixtures": "node dist/fixtures-cli.js",
-    "verify": "tsc -p tsconfig.json && node dist/verify.js"
+    "verify": "tsc -p tsconfig.json && node dist/verify.js",
+    "verify:upgrade": "tsc -p tsconfig.json && tsc -p legacy/tsconfig.json && node dist/upgrade-verify.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

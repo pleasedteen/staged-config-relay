@@ -288,13 +288,13 @@ async function main(): Promise<void> {
   const read0 = await readConfig('svc-a');
   check(
     'durable read returns the complete v0 initial config',
-    read0.version === 0 && read0.digest === initialDigest
+    read0.version === 0 && (read0.digestV2 ?? read0.digest) === initialDigest
       && Object.keys(read0.config).length === initialKeyCount,
   );
   const live0 = await readConfig('svc-a', true);
   check(
     'live read comes directly from the running instance',
-    live0.source === 'instance-live' && live0.digest === initialDigest,
+    live0.source === 'instance-live' && (live0.digestV2 ?? live0.digest) === initialDigest,
   );
 
   // --- 2. batched gating + later-release-wins (svc-a / svc-b only) ---------
@@ -327,6 +327,65 @@ async function main(): Promise<void> {
   check(
     'svc-b converges after its own r2 batch',
     readInstanceState('svc-b').config['short/setting-00'] === 'r2-wins',
+  );
+
+  // --- 2b. special keys delivered verbatim --------------------------------
+  console.log('\n[2b] special keys: __proto__ and delimiter/NUL bearing keys/values');
+  const trickyKey = '__proto__';
+  const trickyValue = 'a=b&c;d\t e\u0000f%20g/\\h';
+  const separatorKey = 'weird/key=with&separators;';
+  const nulValueKey = 'short/nul-value';
+  const rTricky = await createRelease(
+    [
+      { key: trickyKey, value: trickyValue },
+      { key: separatorKey, value: 'v=1&x=2' },
+      { key: nulValueKey, value: 'line1\nline2' },
+    ],
+    'special-key fidelity',
+  );
+  await gate(rTricky, ['svc-a']);
+  await waitAcked('svc-a');
+  const trickyState = readInstanceState('svc-a');
+  check(
+    '__proto__ is stored as an ordinary own key, not on Object.prototype',
+    Object.prototype.hasOwnProperty.call(trickyState.config, '__proto__')
+      && trickyState.config['__proto__'] === trickyValue
+      && !Object.prototype.hasOwnProperty.call({}, '__proto__')
+      && ({} as Record<string, unknown>).polluted === undefined,
+  );
+  check(
+    'a key containing separator characters round-trips verbatim',
+    Object.prototype.hasOwnProperty.call(trickyState.config, separatorKey)
+      && trickyState.config[separatorKey] === 'v=1&x=2',
+  );
+  check(
+    'a value containing NUL/newline bytes round-trips verbatim',
+    trickyState.config[nulValueKey] === 'line1\nline2',
+  );
+  // Delete the special key again; the delete op must target the own entry.
+  const rTrickyDel = await createRelease(
+    [
+      { key: trickyKey },
+      { key: separatorKey },
+    ],
+    'special-key delete',
+  );
+  await gate(rTrickyDel, ['svc-a']);
+  await waitAcked('svc-a');
+  const afterDelete = readInstanceState('svc-a');
+  check(
+    'deleting __proto__ and the separator key removes only those own entries',
+    !Object.prototype.hasOwnProperty.call(afterDelete.config, '__proto__')
+      && !Object.prototype.hasOwnProperty.call(afterDelete.config, separatorKey)
+      && afterDelete.config[nulValueKey] === 'line1\nline2'
+      && !Object.prototype.hasOwnProperty.call({}, '__proto__'),
+  );
+  // The durable server snapshot must carry the same verbatim entries.
+  const trickyRead = await readConfig('svc-a');
+  check(
+    'durable snapshot preserves the surviving special entries value-for-value',
+    trickyRead.config[nulValueKey] === 'line1\nline2'
+      && digestConfig(trickyRead.config) === (trickyRead.digestV2 ?? trickyRead.digest),
   );
 
   // --- 3. pause / resume ----------------------------------------------------
@@ -418,8 +477,8 @@ async function main(): Promise<void> {
     'offline read uses durable snapshot with the full key set',
     offline.source === 'server-snapshot'
       && Object.keys(offline.config).length === initialKeyCount
-      && offline.digest === digestConfig(offline.config)
-      && offline.digest === initialDigest,
+      && digestConfig(offline.config) === (offline.digestV2 ?? offline.digest)
+      && (offline.digestV2 ?? offline.digest) === initialDigest,
   );
 
   // --- 6. rollback / late delivery rejection -------------------------------
@@ -542,7 +601,8 @@ async function main(): Promise<void> {
   const offlineFinal = await readConfig('svc-c');
   check(
     'durable read after reconnect matches the instance file',
-    offlineFinal.digest === finalState.digest && offlineFinal.version === finalState.version,
+    (offlineFinal.digestV2 ?? offlineFinal.digest) === finalState.digest
+      && offlineFinal.version === finalState.version,
   );
 
   // --- 9. SIGKILL recovery ---------------------------------------------------
@@ -562,11 +622,12 @@ async function main(): Promise<void> {
   await waitFor('server recovered from the event log', async () =>
     !!findLine(server2, (o) => o.event === 'server-started'), 8000);
   const recoveredProgress = await progress();
-  // r1, r2, r3, r4 + 102 rotations + 1 restore = 107 releases.
+  // r1, r2, r3, r4, two special-key releases + 102 rotations + 1 restore.
+  const expectedBatchCount = rotationIds.length + 7;
   check(
     'recovered server remembers every release and target',
-    recoveredProgress.batches.length === rotationIds.length + 5,
-    `${recoveredProgress.batches.length} batches`,
+    recoveredProgress.batches.length === expectedBatchCount,
+    `${recoveredProgress.batches.length} batches (expected ${expectedBatchCount})`,
   );
   const a2 = startInstance('svc-a');
   procs['svc-a'] = a2;
@@ -583,7 +644,8 @@ async function main(): Promise<void> {
   const aRead = await readConfig('svc-a');
   check(
     'restarted instance kept and re-reported its persisted effective config',
-    digestConfig(aState.config) === aRead.digest && aState.version === aRead.version,
+    digestConfig(aState.config) === (aRead.digestV2 ?? aRead.digest)
+      && aState.version === aRead.version,
   );
 
   await printProgress('final batch progress');

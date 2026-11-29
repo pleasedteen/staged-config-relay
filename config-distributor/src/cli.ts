@@ -12,6 +12,7 @@
  */
 import { ConfigOp, ControlRequest } from './protocol';
 import { callServer } from './control-client';
+import { validateOps } from './util';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -67,6 +68,7 @@ async function main(): Promise<void> {
       break;
     case 'create': {
       const ops = parseOps();
+      validateOps(ops);
       request = { kind: 'create-release', ops, note: opt('note', '') };
       break;
     }
@@ -135,7 +137,11 @@ function printResponse(res: unknown): void {
   }
   if (r.kind === 'read-config-response') {
     const cfg = r.config as Record<string, string>;
-    console.log(`instance=${r.instanceId} version=v${r.version} source=${r.source} digest=${r.digest}`);
+    const digestV2 = (r as { digestV2?: string }).digestV2;
+    console.log(
+      `instance=${r.instanceId} version=v${r.version} source=${r.source} ` +
+        `digest=${r.digest}${digestV2 ? ` digestV2=${digestV2}` : ''}`,
+    );
     console.log(`keys=${Object.keys(cfg).length}`);
     for (const k of Object.keys(cfg).sort()) {
       const v = cfg[k]!;

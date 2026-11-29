@@ -6,13 +6,19 @@
  *   - operator control clients (CLI / verifier)
  *
  * Reconciliation on (re)connect:
- *   1. instance sends hello with its effective version + full-config digest;
- *   2. if the digest already equals the target, no config data moves;
+ *   1. instance sends hello with its effective version plus the legacy v1
+ *      digest and, when it is generation 2, the unambiguous v2 digest;
+ *   2. if its content already equals the target, no config data moves;
  *   3. otherwise the server diffs the target against the snapshot version
- *      matching that digest (content-addressed) and sends only the diff;
- *   4. an unknown digest falls back to one full snapshot;
+ *      matching that baseline (v2 digest when available, else a version
+ *      cross-checked v1 lookup) and sends only the diff;
+ *   4. an unrecognizable baseline falls back to one full snapshot;
  *   5. the instance persists atomically, then acks; versions are strictly
  *      monotonic on the instance, so late/lower-version deliveries are rejected.
+ *
+ * Mixed-version fleets: a generation-2 server fills both digest fields on
+ * every outbound message and accepts acks from generation-1 instances that
+ * only carry the legacy digest. Either side may be upgraded first.
  */
 import * as net from 'net';
 import { randomUUID } from 'crypto';
@@ -24,13 +30,14 @@ import {
   ControlResponse,
   HelloMessage,
   LiveConfigResponse,
+  PROTOCOL_VERSION,
   ReadConfigResponse,
   ServerToAgent,
 } from './protocol';
 import { FrameConnection } from './frames';
 import { Store } from './store';
 import { buildFixtures } from './fixtures';
-import { digestConfig, diffConfigs } from './util';
+import { digestConfigV2, diffConfigs } from './util';
 
 /** Diffs larger than this after serialization are replaced by a snapshot. */
 const DIFF_BYTE_BUDGET = 24 * 1024;
@@ -39,7 +46,12 @@ interface AgentSession {
   instanceId: string;
   conn: FrameConnection;
   currentVersion: number;
-  currentDigest: string;
+  /** Unambiguous v2 digest of the instance content ('' for legacy peers). */
+  currentDigestV2: string;
+  /** Legacy v1 digest of the instance content. */
+  currentDigestV1: string;
+  /** Protocol generation spoken by the connected instance. */
+  protocolVersion: number;
 }
 
 export interface ServerOptions {
@@ -147,11 +159,15 @@ export class ConfigServer {
     const existing = this.sessions.get(msg.instanceId);
     if (existing && existing.conn !== conn) existing.conn.destroy();
 
+    const protocolVersion =
+      typeof msg.protocolVersion === 'number' ? msg.protocolVersion : 1;
     const session: AgentSession = {
       instanceId: msg.instanceId,
       conn,
       currentVersion: msg.version,
-      currentDigest: msg.digest,
+      currentDigestV2: typeof msg.digestV2 === 'string' ? msg.digestV2 : '',
+      currentDigestV1: msg.digest,
+      protocolVersion,
     };
     this.sessions.set(msg.instanceId, session);
     this.store.touchInstance(msg.instanceId);
@@ -173,10 +189,19 @@ export class ConfigServer {
           return;
         }
         try {
-          this.store.recordAck(msg.instanceId, msg.version, msg.digest);
+          this.store.recordAck(
+            msg.instanceId,
+            msg.version,
+            typeof msg.digestV2 === 'string' ? msg.digestV2 : '',
+            msg.digest,
+          );
           if (session) {
             session.currentVersion = msg.version;
-            session.currentDigest = msg.digest;
+            session.currentDigestV1 = msg.digest;
+            session.currentDigestV2 =
+              typeof msg.digestV2 === 'string'
+                ? msg.digestV2
+                : this.store.getTarget(msg.instanceId).digest;
           }
         } catch (err) {
           this.emitLog(`ack-error`, { instance: msg.instanceId, error: (err as Error).message });
@@ -201,37 +226,37 @@ export class ConfigServer {
   }
 
   /**
-   * Bring one connected session onto its current target. Uses the instance's
-   * reported digest as the diff baseline when the server knows that snapshot.
+   * Bring one connected session onto its current target. Generation-2
+   * sessions are matched on the unambiguous v2 digest; legacy sessions are
+   * matched on v1, with their reported version disambiguating collisions.
    */
   private reconcile(session: AgentSession): void {
     const { instanceId } = session;
     const target = this.store.getTarget(instanceId);
+    const isV2 = session.protocolVersion >= PROTOCOL_VERSION;
 
-    if (target.digest === session.currentDigest) {
+    const alreadyOnTarget = isV2
+      ? session.currentDigestV2 === target.digest
+      : session.currentDigestV1 === target.digestV1;
+
+    if (alreadyOnTarget) {
       // Already holding the target content; confirm the target version only.
-      const msg: ServerToAgent = {
-        kind: 'reconcile',
-        targetVersion: target.version,
-        targetDigest: target.digest,
-        baseVersion: session.currentVersion,
-        ops: null,
-      };
-      session.conn.send(msg);
+      session.conn.send(this.confirmMessage(session, target.version, target.digest, target.digestV1));
       return;
     }
 
-    const baseVersion = this.store.versionForDigest(instanceId, session.currentDigest);
+    const baseVersion = this.store.resolveBaselineVersion(
+      instanceId,
+      session.currentVersion,
+      session.currentDigestV2,
+      session.currentDigestV1,
+    );
     if (baseVersion === undefined) {
       // Unknown baseline: the safe, still-bounded fallback is one snapshot.
       const config = this.store.loadConfigForVersion(instanceId, target.version);
-      const snap: ServerToAgent = {
-        kind: 'snapshot',
-        targetVersion: target.version,
-        targetDigest: target.digest,
-        config,
-      };
-      session.conn.send(snap);
+      session.conn.send(
+        this.snapshotMessage(session, target.version, target.digest, target.digestV1, config),
+      );
       return;
     }
 
@@ -241,24 +266,56 @@ export class ConfigServer {
     const wireSize = Buffer.byteLength(JSON.stringify(ops));
 
     if (wireSize > DIFF_BYTE_BUDGET) {
-      const snap: ServerToAgent = {
-        kind: 'snapshot',
-        targetVersion: target.version,
-        targetDigest: target.digest,
-        config: targetConfig,
-      };
-      session.conn.send(snap);
+      session.conn.send(
+        this.snapshotMessage(session, target.version, target.digest, target.digestV1, targetConfig),
+      );
       return;
     }
 
-    const msg: ServerToAgent = {
+    const reconcile: ServerToAgent = {
       kind: 'reconcile',
       targetVersion: target.version,
-      targetDigest: target.digest,
+      targetDigest: target.digestV1,
       baseVersion,
       ops,
     };
-    session.conn.send(msg);
+    if (isV2) reconcile.targetDigestV2 = target.digest;
+    session.conn.send(reconcile);
+  }
+
+  /** Confirm-only message. V2 fields are included only for generation-2 peers. */
+  private confirmMessage(
+    session: AgentSession,
+    version: number,
+    digestV2: string,
+    digestV1: string,
+  ): ServerToAgent {
+    const msg: ServerToAgent = {
+      kind: 'reconcile',
+      targetVersion: version,
+      targetDigest: digestV1,
+      baseVersion: session.currentVersion,
+      ops: null,
+    };
+    if (session.protocolVersion >= PROTOCOL_VERSION) msg.targetDigestV2 = digestV2;
+    return msg;
+  }
+
+  private snapshotMessage(
+    session: AgentSession,
+    version: number,
+    digestV2: string,
+    digestV1: string,
+    config: Config,
+  ): ServerToAgent {
+    const msg: ServerToAgent = {
+      kind: 'snapshot',
+      targetVersion: version,
+      targetDigest: digestV1,
+      config,
+    };
+    if (session.protocolVersion >= PROTOCOL_VERSION) msg.targetDigestV2 = digestV2;
+    return msg;
   }
 
   private pushToConnected(instanceIds: string[]): void {
@@ -349,11 +406,16 @@ export class ConfigServer {
         this.liveRequests.set(reqId, { resolve, timer });
         session.conn.send({ kind: 'live-config-request', reqId } as ServerToAgent);
       });
+      const v2 =
+        typeof response.digestV2 === 'string'
+          ? response.digestV2
+          : digestConfigV2(response.config);
       return {
         kind: 'read-config-response',
         instanceId,
         version: response.version,
         digest: response.digest,
+        digestV2: v2,
         source: 'instance-live',
         config: response.config,
       };
@@ -365,7 +427,8 @@ export class ConfigServer {
       kind: 'read-config-response',
       instanceId,
       version: snap.version,
-      digest: snap.digest,
+      digest: snap.digestV1,
+      digestV2: snap.digest,
       source: 'server-snapshot',
       config: snap.config,
     };
@@ -374,8 +437,4 @@ export class ConfigServer {
   private emitLog(event: string, detail: Record<string, unknown>): void {
     process.stdout.write(`${JSON.stringify({ serverEvent: event, ...detail })}\n`);
   }
-}
-
-export function expectedDigest(config: Config): string {
-  return digestConfig(config);
 }
